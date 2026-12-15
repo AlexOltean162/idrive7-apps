@@ -8,7 +8,7 @@
       "description": "自定义氛围灯颜色和动画，可为不同驾驶模式设置不同的灯光效果。"
     }
   },
-  "version": "2.8.16",
+  "version": "2.8.17",
   "vendor": "custom",
   "loggingId": "OAA4",
   "iconGlyph": "ambient",
@@ -114,6 +114,13 @@
       "type": "choice",
       "default": "upper",
       "options": [["upper", "Upper lights"], ["lower", "Lower lights (like BMW)"]]
+    },
+    {
+      "key": "lightPace",
+      "label": "Animation pace (lighter: fewer light updates, less load on the head unit)",
+      "type": "choice",
+      "default": "balanced",
+      "options": [["smooth", "Smoothest"], ["balanced", "Balanced"], ["light", "Lightest"]]
     },
     {
       "key": "nightDim",

@@ -275,8 +275,9 @@ ok(Math.round(S.hueOf([0, 0, 255])) === 240 && S.hsv(120, 1, 1).join() === '0,25
     writes.length = 0;
     lights.show(look('rainbow'));
     await sleep(60);
-    // (from the rainbow's first write: the breathing's write under way at the switch may land first)
-    const rw = writes.slice(Math.max(0, writes.findIndex((w) => w[2] === 0)));
+    // (from the rainbow's first write: the breathing's write under way at the switch may land first, and it is a NAD 0
+    // write too, so the rainbow's is told by its full brightness on the first bus, where every frame starts)
+    const rw = writes.slice(Math.max(0, writes.findIndex((w) => w[2] === 0 && w[0] === 0xda && w[4] === 80)));
     ok(rw.length >= 2 && rw.slice(0, 2).every((w) => w[2] === 0 && w.slice(5, 8).join() === rw[0].slice(5, 8).join()), 'rainbow: the whole car one colour, 2 writes a frame');
     writes.length = 0;
     lights.show(look('wave'));
@@ -573,8 +574,11 @@ ok(Math.round(S.hueOf([0, 0, 255])) === 240 && S.hsv(120, 1, 1).join() === '0,25
         lc.overlay('doors', null);
         await sleep(200);
         const end = clock; hw.length = 0;
+        // (the scene stands still under the blink: the other lights keep their still colour's 60 s hold, so only a light
+        // left with a blink's 5 s hold needs its renewal in time)
+        const short = Array.from(lc._last.values()).some((h) => h.hold < 60);
         for (let i = 0; i < 10; i++) { clock += 500; lc._kick(); await sleep(100); }
-        ok(hw.some((w) => w.on === 1 && w.at - end < 5000), 'after a blink: the still colour renewed before the blink\'s 5 s hold runs out');
+        ok(!short || hw.some((w) => w.on === 1 && w.at - end < 5000), 'after a blink: the still colour renewed before the blink\'s 5 s hold runs out');
         lc.stop();
         await sleep(50);
     }
@@ -623,6 +627,57 @@ ok(Math.round(S.hueOf([0, 0, 255])) === 240 && S.hsv(120, 1, 1).join() === '0,25
         for (let i = 0; i < 20; i++) { await sleep(10); clock += 100; lc._kick(); }
         ok(n0.indexOf(0) >= 0 && lc.lights.every((l) => shown[l.bus][l.nad - 1] === want(l)), 'a new colour: still a bus-wide write (NAD 0) where most lights take it, then every light its own');
         lc.stop();
+        await sleep(30);
+    }
+
+    // a blink over a moving scene: the scene stands still, each blink frame only the blinking light's own write (no
+    // NAD 0 of the scene's colour over it, no write for the other bus), and the scene goes on from where it stood
+    {
+        let clock = 2e6;
+        const hw = [];
+        const pdiag = { physical: async (t, sid, data) => {
+            await sleep(1);
+            if (sid === 0x22) return diag.physical(t, sid, data);
+            hw.push({ at: clock, bus: data[0] === 0xda ? 0 : 1, nad: data[2], on: data[3], bright: data[4], rgb: data.slice(5, 8).join() });
+            clock += 200;                                    // a write through the gateway: ~200 ms
+            return [0x6e, data[0], data[1]];
+        } };
+        const lp = new Lights({ diag: pdiag, log, now: () => clock });
+        await lp.find();
+        lp.show(look('rainbow', { upper: { rgb: [255, 0, 0], bright: 80 }, lower: { rgb: [255, 0, 0], bright: 80 } }));
+        await sleep(60);
+        const blinkOn = (t, on) => (on ? { rgb: [0, 230, 60], bright: 100 } : { rgb: [0, 0, 0], bright: 0 });
+        lp.overlay('turn', (x) => x.bus === 0 && x.nad === 2, blinkOn);
+        const frozenT = lp._sceneT(clock);
+        await sleep(40); hw.length = 0;
+        await sleep(150);
+        const during = hw.slice();
+        ok(during.length >= 4 && during.every((w) => w.bus === 0 && w.nad === 2), 'blink over a rainbow: only the blinking light written (' + during.map((w) => w.bus + ':' + w.nad).join(' ') + ')');
+        ok(during.some((w) => w.rgb === '0,230,60') && during.some((w) => w.bright === 0), 'blink: on and off in turn');
+        ok(lp._sceneT(clock) === frozenT, 'the rainbow stands still under the blink');
+        lp.overlay('turn', null);
+        ok(Math.abs(lp._sceneT(clock) - frozenT) < 1, 'blink off: the rainbow goes on from where it stood');
+        hw.length = 0;
+        await sleep(60);
+        ok(hw.some((w) => w.nad === 0 && w.bus === 1), 'blink off: the rainbow written to both buses again');
+
+        // dark (off by day: brightness 0): a moving scene is written dark once, not again and again
+        lp.dim(0);
+        await sleep(60); hw.length = 0;
+        await sleep(100);
+        ok(hw.length === 0, 'a rainbow at no brightness: nothing more written (' + hw.length + ')');
+        lp.dim(1);
+
+        // pace: a rest after each write ('light' 200 ms), give-backs at once
+        lp.pace('light');
+        await sleep(60); hw.length = 0;
+        // (the rest is timed on the lights' clock: moved on here as the car's would)
+        for (let i = 0; i < 12; i++) { clock += 50; lp._kick(); await sleep(15); }
+        const gaps = hw.slice(1).map((w, i) => w.at - hw[i].at);
+        ok(hw.length >= 2 && gaps.every((g) => g >= 200 + 200), 'pace light: each write 200 ms after the last one ended (' + gaps.join() + ')');
+        lp.pace('nonsense');
+        ok(lp.gapMs === 0 && lp.paceLevel === 'smooth', 'an unknown pace: smooth');
+        lp.stop();
         await sleep(30);
     }
 

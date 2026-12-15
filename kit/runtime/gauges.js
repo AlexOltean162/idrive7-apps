@@ -143,6 +143,18 @@ function layer(key, w, h, draw, textScale) {
     return L;
 }
 function onLayerDrop(fn) { layerDrop = fn; }
+/**
+ * Forget a layer made by layer(key, w, h, draw, textScale) (the same key and textScale) and free its texture in the
+ * renderer: for layers an app knows it will not show again (a view the user has turned away from), so they do not
+ * sit in GPU memory until the 120 are reached.
+ */
+function forgetLayer(key, textScale) {
+    key = key + '|' + (textScale || 1) + '|' + getLanguage();
+    const L = layers.get(key);
+    if (!L) return;
+    layers.delete(key); dropLayer(L);
+    if (layerDrop) layerDrop(L.layerId);
+}
 
 /** Colour of value v: the zone it falls in, else `base` (default accent). */
 function zoneColor(t, g, v, base) {
@@ -1014,7 +1026,7 @@ function stripes(cv, t, x, y, w) {
 }
 
 module.exports = {
-    BAR_H, TOP, BOTTOM, pageBottom, MARGIN, toMargin, frame, header, layer, onLayerDrop, panel, segBar, radial, needle, ring, bar, stat, readout,
+    BAR_H, TOP, BOTTOM, pageBottom, MARGIN, toMargin, frame, header, layer, forgetLayer, onLayerDrop, panel, segBar, radial, needle, ring, bar, stat, readout,
     shiftLights, gear, chart, table, pill, tyres, gmeter, menuBar, stripes, button, segment, chip, nameCase, picked, halo, glyph, onColour, onConfirm, smooth, hold, niceStep,
     fmt, isNum, clamp, mix, zoneColor, withAlpha, ramp,
 };

@@ -130,62 +130,131 @@ const glow = (rgb, bright, a) => { const f = 0.25 + 0.75 * Math.max(0, Math.min(
 const COL = { inside: [140, 148, 160], sill: [210, 216, 224], body: [236, 240, 246], edge: [236, 240, 246], mesh: [150, 158, 170], glass: [140, 182, 225], wheel: [190, 196, 204], lamp: [255, 255, 255], tail: [255, 50, 60] };
 const WID = { inside: 1.2, sill: 1.6, body: 2, edge: 1.8, mesh: 1, glass: 1.6, wheel: 1.6, lamp: 3, tail: 3 };
 
-function drawCarView(cv, t, box, lights, colourOf, opts) {
-    const o = opts || {};
-    const pitch = Math.max(0, Math.min(MAX_PITCH, o.pitch || 0)), roll = Math.max(-MAX_ROLL, Math.min(MAX_ROLL, o.roll || 0));
-    const pr = viewer(pitch, o.rhd ? -roll : roll);
+/*
+ * A view (box, pitch, roll, rhd) worked out once: every point of the car projected, its lines sorted far to near,
+ * the body as two lists of draw ops (under the lights: shadow, floor, what is inside, the far lines; over them: the
+ * near lines), their bounds, and the lights' places (got on first use). A frame then only replays the ops, or blits
+ * them as two cached layers (drawn once into a texture by the renderer), and draws the lights in their colours. The
+ * last KEEP_VIEWS views are kept; one turned away from drops its layers (opts.forgetLayer).
+ *   op: ['q', [[x, y] x4], colour] | ['l', xa, ya, xb, yb, width, colour] | ['t', [[x, y]...] (a strip), colour]
+ */
+const VIEWS = new Map(), KEEP_VIEWS = 4;
+
+function viewOf(box, pitch, roll, rhd, forget) {
+    const key = [box.x, box.y, box.w, box.h, pitch.toFixed(2), roll.toFixed(2), rhd ? 1 : 0].join('/');
+    let v = VIEWS.get(key);
+    if (v) { VIEWS.delete(key); VIEWS.set(key, v); return v; }
+    const pr = viewer(pitch, rhd ? -roll : roll);
     // a scale that stays as the view turns: the car's length fits the box's height from straight above
     const k = Math.min(box.h / ((XF - XR) * 1.12), box.w / (2 * W * 1.45)), cx = box.x + box.w / 2, cy = box.y + box.h / 2;
-    const S = (p) => { const q = pr([p[0] - XM, p[1], p[2]]); return [cx + (o.rhd ? -q[0] : q[0]) * k, cy + (q[1] + 0.55 * Math.sin(pitch * Math.PI / 180)) * k, q[2]]; };
+    const lift = 0.55 * Math.sin(pitch * Math.PI / 180);
+    const S = (p) => { const q = pr([p[0] - XM, p[1], p[2]]); return [cx + (rhd ? -q[0] : q[0]) * k, cy + (q[1] + lift) * k, q[2]]; };
+    const xy = (q) => [q[0], q[1]];
+    const under = [], over = [];
     // its shadow on the ground, then the body's mass: the plan at the belt filled dark
-    const strip = (f, z, c) => { for (let i = 0; i < 24; i++) { const xa = XF - (XF - XR) * i / 24, xb = XF - (XF - XR) * (i + 1) / 24; cv.quad([S([xa, f(xa), z]), S([xa, -f(xa), z]), S([xb, -f(xb), z]), S([xb, f(xb), z])].map((q) => [q[0], q[1]]), c); } };
+    const strip = (f, z, c) => { for (let i = 0; i < 24; i++) { const xa = XF - (XF - XR) * i / 24, xb = XF - (XF - XR) * (i + 1) / 24; under.push(['q', [S([xa, f(xa), z]), S([xa, -f(xa), z]), S([xb, -f(xb), z]), S([xb, f(xb), z])].map(xy), c]); } };
     strip((x) => plan(x) * 1.06, 0, [0, 0, 0, 120]);
     strip(plan, 0.5, [22, 25, 30, 235]);
     // the cabin's floor a shade lighter, what is inside filled, so the lights' places read against them
     strip((x) => plan(x) * 0.9, 0.1, [27, 30, 36, 255]);
-    INSIDE.forEach(([pts, c]) => cv.quad(pts.map((q) => { const r = S(q); return [r[0], r[1]]; }), c));
+    INSIDE.forEach(([pts, c]) => under.push(['q', pts.map((q) => xy(S(q))), c]));
     const segs = [];
     LINES.forEach(([pts, kind]) => { const q = pts.map(S); for (let i = 1; i < q.length; i++) segs.push([q[i - 1], q[i], kind]); });
     let d0 = Infinity, d1 = -Infinity;
     segs.forEach(([a, b]) => { d0 = Math.min(d0, a[2], b[2]); d1 = Math.max(d1, a[2], b[2]); });
     segs.sort((a, b) => (a[0][2] + a[1][2]) - (b[0][2] + b[1][2]));
     const near = (d) => (d - d0) / Math.max(1e-6, d1 - d0);
-    // the lights: an upper one a bright strip in a soft spread of its colour; a lower one a pool of light on the floor
-    // round it (where a footwell or a door pocket lights), the lamp itself a dot in the middle
-    const drawLights = () => {
-        const pool = (l, c) => {
-            const [x, y, z] = lightPoint(l.x, l.y, l.part), rgb = c.rgb, br = c.bright, r = 0.17;
-            for (let ring = 3; ring >= 1; ring--) {
-                const rr = r * ring / 3, pts = [];
-                for (let a = 0; a < 16; a++) { const q = a / 16 * Math.PI * 2; pts.push(S([x + rr * Math.cos(q), y + rr * 0.8 * Math.sin(q), 0.08])); }
-                for (let a = 1; a < 15; a++) cv.quad([pts[0], pts[a], pts[a + 1], pts[a + 1]].map((q) => [q[0], q[1]]), glow(rgb, br, 0.2));
-            }
-            return S([x, y, z]);
-        };
-        lights.forEach((l) => {
-            const c = colourOf(l), rgb = c ? c.rgb : [90, 96, 104], br = c ? c.bright : 30;
-            if (c && br <= 0) return;
-            if (l.x2 != null) {
-                const a = S(lightPoint(l.x, l.y, l.part)), b = S(lightPoint(l.x2, l.y2, l.part));
-                if (c) [[22, 0.12], [13, 0.26], [8, 0.5]].forEach(([w, al]) => cv.line(a[0], a[1], b[0], b[1], w, glow(rgb, br, al)));
-                cv.line(a[0], a[1], b[0], b[1], 4, glow(rgb, br, c ? 1 : 0.6));
-                if (c) cv.line(a[0], a[1], b[0], b[1], 1.5, glow(rgb.map((v) => Math.round(v + (255 - v) * 0.7)), br, 0.95));
-            } else {
-                const p = c ? pool(l, c) : S(lightPoint(l.x, l.y, l.part));
-                cv.circle(p[0], p[1], 4, glow(c ? rgb.map((v) => Math.round(v + (255 - v) * 0.5)) : rgb, br, c ? 1 : 0.6));
-            }
-            if (l.fault) { const p = S(lightPoint(l.x, l.y, l.part)); cv.circle(p[0], p[1], 6, t.warn || '#ffb000'); }
-        });
-    };
-    // the far lines, the lights inside, then the near lines over them (see-through)
+    // the far lines, (the lights inside,) then the near lines over them (see-through)
     let lit = false;
     segs.forEach(([a, b, kind]) => {
         const n = near((a[2] + b[2]) / 2);
-        if (!lit && n > 0.55) { drawLights(); lit = true; }
+        if (!lit && n > 0.55) lit = true;
         const c = COL[kind], al = kind === 'lamp' || kind === 'tail' ? 0.95 : kind === 'inside' ? 0.75 : (kind === 'mesh' ? 0.08 : 0.16) + (kind === 'mesh' ? 0.4 : 0.78) * n * n;
-        cv.line(a[0], a[1], b[0], b[1], WID[kind], [c[0], c[1], c[2], Math.round(255 * al)]);
+        (lit ? over : under).push(['l', a[0], a[1], b[0], b[1], WID[kind], [c[0], c[1], c[2], Math.round(255 * al)]]);
     });
-    if (!lit) drawLights();
+    // the bounds of everything drawn (the widest line's half and a pixel more round it): the layers' size
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const grow = (x, y) => { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; };
+    under.concat(over).forEach((op) => { if (op[0] === 'l') { grow(op[1], op[2]); grow(op[3], op[4]); } else op[1].forEach((q) => grow(q[0], q[1])); });
+    const ox = Math.floor(x0) - 4, oy = Math.floor(y0) - 4;
+    v = { key, S, under, over, ox, oy, w: Math.ceil(x1) + 4 - ox, h: Math.ceil(y1) + 4 - oy, places: new Map(), layered: null };
+    VIEWS.set(key, v);
+    while (VIEWS.size > KEEP_VIEWS) {
+        const old = VIEWS.keys().next().value, ov = VIEWS.get(old);
+        VIEWS.delete(old);
+        if (ov.layered && forget) { forget('carview-under|' + old, ov.layered.textScale); forget('carview-over|' + old, ov.layered.textScale); }
+    }
+    return v;
+}
+
+/* Draw a view's ops, moved by dx, dy (a layer's own place: its top left at 0, 0). */
+function replay(cv, ops, dx, dy) {
+    const mv = (q) => [q[0] + dx, q[1] + dy];
+    for (let i = 0; i < ops.length; i++) {
+        const op = ops[i];
+        if (op[0] === 'l') cv.line(op[1] + dx, op[2] + dy, op[3] + dx, op[4] + dy, op[5], op[6]);
+        else if (op[0] === 'q') cv.quad(dx || dy ? op[1].map(mv) : op[1], op[2]);
+        else cv.fill(dx || dy ? op[1].map(mv) : op[1], op[2], true);
+    }
+}
+
+/* A light's place in a view, worked out once: a line's ends, or a lower light's dot and the pool of light round it on
+ * the floor (three rings, each one strip: top half then bottom half back). */
+function placeOf(v, l) {
+    const key = l.x + ',' + l.y + ',' + l.x2 + ',' + l.y2 + ',' + l.part;
+    let p = v.places.get(key);
+    if (p) return p;
+    if (l.x2 != null) p = { a: v.S(lightPoint(l.x, l.y, l.part)), b: v.S(lightPoint(l.x2, l.y2, l.part)) };
+    else {
+        const [x, y, z] = lightPoint(l.x, l.y, l.part), r = 0.17, rings = [];
+        for (let ring = 3; ring >= 1; ring--) {
+            const rr = r * ring / 3, at = (q) => { const s = v.S([x + rr * Math.cos(q), y + rr * 0.8 * Math.sin(q), 0.08]); return [s[0], s[1]]; };
+            const top = [], bottom = [];
+            for (let a = 0; a <= 8; a++) { top.push(at(Math.PI - a * Math.PI / 8)); bottom.push(at(Math.PI + a * Math.PI / 8)); }
+            rings.push(top.concat(bottom.reverse()));
+        }
+        p = { dot: v.S([x, y, z]), rings };
+    }
+    p.mark = v.S(lightPoint(l.x, l.y, l.part));
+    v.places.set(key, p);
+    return p;
+}
+
+/*
+ * opts.layer (kit gauges layer()) and opts.forgetLayer: the body drawn as two cached layers; opts.live (a finger turning
+ * the car: a new view each frame) draws it straight, so no texture is made for a view seen once.
+ */
+function drawCarView(cv, t, box, lights, colourOf, opts) {
+    const o = opts || {};
+    const pitch = Math.max(0, Math.min(MAX_PITCH, o.pitch || 0)), roll = Math.max(-MAX_ROLL, Math.min(MAX_ROLL, o.roll || 0));
+    const v = viewOf(box, pitch, roll, !!o.rhd, o.forgetLayer);
+    const layered = !!(o.layer && !o.live && typeof cv.blit === 'function');
+    const body = (part, ops) => {
+        if (!layered) return replay(cv, ops, 0, 0);
+        v.layered = { textScale: cv.textScale };
+        cv.blit(o.layer('carview-' + part + '|' + v.key, v.w, v.h, (r) => replay(r, ops, -v.ox, -v.oy), cv.textScale), v.ox, v.oy);
+        return null;
+    };
+    body('under', v.under);
+    // the lights: an upper one a bright strip in a soft spread of its colour; a lower one a pool of light on the floor
+    // round it (where a footwell or a door pocket lights), the lamp itself a dot in the middle
+    lights.forEach((l) => {
+        const c = colourOf(l), rgb = c ? c.rgb : [90, 96, 104], br = c ? c.bright : 30;
+        if (c && br <= 0) return;
+        const p = placeOf(v, l);
+        if (p.a) {
+            const a = p.a, b = p.b;
+            if (c) [[22, 0.12], [13, 0.26], [8, 0.5]].forEach(([w, al]) => cv.line(a[0], a[1], b[0], b[1], w, glow(rgb, br, al)));
+            cv.line(a[0], a[1], b[0], b[1], 4, glow(rgb, br, c ? 1 : 0.6));
+            if (c) cv.line(a[0], a[1], b[0], b[1], 1.5, glow(rgb.map((x) => Math.round(x + (255 - x) * 0.7)), br, 0.95));
+        } else {
+            if (c) { const pool = glow(rgb, br, 0.2); p.rings.forEach((ring) => cv.fill(ring, pool, true)); }
+            const d = c ? p.dot : p.mark;
+            cv.circle(d[0], d[1], 4, glow(c ? rgb.map((x) => Math.round(x + (255 - x) * 0.5)) : rgb, br, c ? 1 : 0.6));
+        }
+        if (l.fault) cv.circle(p.mark[0], p.mark[1], 6, t.warn || '#ffb000');
+    });
+    body('over', v.over);
 }
 
 module.exports = { drawCarView, MAX_PITCH, MAX_ROLL };

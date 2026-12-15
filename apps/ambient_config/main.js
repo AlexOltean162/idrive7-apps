@@ -50,6 +50,7 @@ const RING = { cx: 290, cy: 288, R: 186, r: 136 }, DIAL = { cx: 655, cy: 400, R:
 
 const ON_BY_DEFAULT = ['follow', 'flashAlerts'];
 const MOVE_DRAW_MS = 250;            // a moving scene's picture: at most 4 a second
+const STROBE_DRAW_MS = 100;          // the Strobe, Sequencer and Stealth tabs: at most 10 a second (the shortest beat is 200 ms)
 const FIND_LATER_MS = 5000;          // lights known from an earlier start: read again once the first colour is out
 const FAULT_RECHECK_MS = 30000;      // a light faulty at the search: read again this long after our colour is on
 const IDLE_MS = 15 * 60000;          // without the car's own state: not driven nor the app used this long = parked and left
@@ -91,7 +92,9 @@ async function background(bg) {
     // light reads that failed (busy or silent) READ_FAILS times in a row: the body module's write is tried first and the
     // reads are left out, as they hang it on some cars (#197, lights.js "Blind")
     const READ_FAILS = 3;
-    const lights = new Lights({ diag, log, known: settings.get('lightsKnown'), writeFirst: (Number(settings.get('lightsReadFails')) || 0) >= READ_FAILS });
+    // (pace: a rest after each write, so the head unit's diagnostic service is not asked without a break, lights.js)
+    const lights = new Lights({ diag, log, known: settings.get('lightsKnown'), writeFirst: (Number(settings.get('lightsReadFails')) || 0) >= READ_FAILS,
+        pace: settings.get('lightPace') || 'balanced' });
     const control = new Control({ settings, lights, ambient, log });
     control.start();
     // with the lights answering, the driving modes' looks replace BMW's colours by mode (ambient.js)
@@ -181,6 +184,7 @@ async function background(bg) {
         if (key === 'follow') control.apply();
         if (key === 'turnGlow' || key === 'doorRed' || key === 'hazardRed' || key === 'drive' || key === 'blinkBoth' || key === 'footwellDoor' || key === 'footwellCar') control.signals();
         if (key === 'doorCar') control.carDoorSetting();
+        if (key === 'lightPace') lights.pace(settings.get('lightPace') || 'balanced');
     });
     const others = new Others({ log }).start();
     // IterioDev's Comfort tool writes the same lights while its own ambient colour is on: then ours stand aside (no
@@ -311,6 +315,8 @@ mgu.run({
         // (pitch) and turned about its length (roll), the nose always up
         const CAR_BOX = [{ x: 790, y: 92, w: 330, h: 404 }, { x: 700, y: 92, w: 420, h: 404 }];
         const carView = { pitch: 0, roll: 0 };
+        // the car's body drawn once per view into the renderer's cached layers; straight while a finger turns it
+        const carOpts = () => Object.assign({ rhd: rhd(), layer: G.layer, forgetLayer: G.forgetLayer, live: !!(drag && drag.what === 'car') }, carView);
         const carAt = (x, y) => page <= 1 && x >= CAR_BOX[page].x && x < CAR_BOX[page].x + CAR_BOX[page].w && y >= CAR_BOX[page].y && y < CAR_BOX[page].y + CAR_BOX[page].h;
         // (a tap: the app in use - the car is not left, also for a car that does not say so)
         const redraw = () => { dirty = true; if (active) active(); return render(); };
@@ -391,7 +397,7 @@ mgu.run({
 
             G.panel(cv, t, 776, 44, 800, 468, editing ? MODE_NAMES[editing] + ' will look' : 'In the car');
             if (lights.state === 'none' && !editing) return drawBmwColours(cv, t);
-            drawCarView(cv, t, CAR_BOX[0], shown(), pictureOf(carNow, l), Object.assign({ rhd: rhd() }, carView));
+            drawCarView(cv, t, CAR_BOX[0], shown(), pictureOf(carNow, l), carOpts());
             const x = 1150;
             legend(cv, t, x, l, true);
             if (editing) return editBar(cv, t, x);
@@ -447,7 +453,7 @@ mgu.run({
             G.panel(cv, t, 678, 44, 898, 468, editing ? MODE_NAMES[editing] + ' will look' : 'In the car');
             // the picture shows the animation picked even before the car has answered
             const preview = (x) => (lights.scene ? lights.at(x) : control.on() ? S.lightAt(l, x, Date.now() - T0) : null);
-            drawCarView(cv, t, CAR_BOX[1], shown(), pictureOf(preview, l), Object.assign({ rhd: rhd() }, carView));
+            drawCarView(cv, t, CAR_BOX[1], shown(), pictureOf(preview, l), carOpts());
             const x = 1150;
             legend(cv, t, x, l, false);
             cv.text('Colours: on the Colour tab', x, 214, 18, t.dim);
@@ -710,14 +716,18 @@ mgu.run({
         setInterval(pauseCheck, 250);
         // moving lights redraw MOVE_DRAW_MS apart (the lights' writes share the app's one thread), the rest when something
         // changes
-        let movedAt = 0;
+        let movedAt = 0, strobeAt = 0;
         const tick = () => {
-            if (page >= 4) { strobeSeen = Date.now(); pauseCheck(); }
+            const now = Date.now();
+            if (page >= 4) { strobeSeen = now; pauseCheck(); }
             const moving = (lights.scene && S.moves(lights.scene)) || (page === 1 && control.on() && S.moves(look()));
-            const due = moving && page <= 1 && Date.now() - movedAt >= MOVE_DRAW_MS;
-            if (due) movedAt = Date.now();
-            // (the Strobe tab: its checks follow the car, so it draws on each tick)
-            return dirty || due || page >= 4 ? render() : null;
+            const due = moving && page <= 1 && now - movedAt >= MOVE_DRAW_MS;
+            if (due) movedAt = now;
+            // (the Strobe tabs: their checks and the sequencer's beat follow the car, so they draw STROBE_DRAW_MS apart,
+            // not on every one of the renderer's up to 60 ticks a second)
+            const strobeDue = page >= 4 && now - strobeAt >= STROBE_DRAW_MS;
+            if (strobeDue) strobeAt = now;
+            return dirty || due || strobeDue ? render() : null;
         };
 
         // the colour ring and the brightness dial under a finger (Colour tab): 'ring' or 'dial', else null

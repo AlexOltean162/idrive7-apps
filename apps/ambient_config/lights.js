@@ -19,6 +19,14 @@
  * something else talks to the body controller (the strobe: the gateway takes one request at a time, and ours in
  * between got its requests refused); it resolves once no write of ours is under way. hold(key, false) goes on.
  *
+ * Blinks over a moving scene: while an overlay is on, the scene stands still at the moment it began (and goes on from
+ * there once the last overlay is off), so each blink frame is only the blinking lights' own writes: no NAD 0 write
+ * of the scene's colour each frame that lit the blinking line in that colour for a moment, and no write for the other
+ * bus's animation in between, so the blink goes about twice as fast and stays clean.
+ * pace(level): a rest after each of our writes, so the head unit's diagnostic service (and the other apps that use
+ * it) gets air between them: 'smooth' none (as fast as the gateway goes), 'balanced' GAP.balanced ms, 'light'
+ * GAP.light ms (fewer frames a second, the least load). Give-backs and one-off commands do not wait.
+ *
  * Blind (#197: G21 / G22 whose body module answers the light read "busy" for a whole drive, or goes silent after
  * it, while BMW's menu still works): the read is a job of its own in the body module and hangs there, the write is
  * another. When the reads fail that way (busy or silent, never a reply without lights), one give-back write per bus
@@ -41,9 +49,11 @@ const ALL = 0;                 // NAD 0: every light of the bus
 const AGAIN_MS = 700;          // a still colour's (or a give-back's) writes once more, this long after the last of them
 const HOLD_WAIT_MS = 3000;     // hold(): the longest it waits for a write (or read-back) of ours under way
 const BUSY_TRIES = 6, BUSY_MS = 400;   // a read answered "busy": asked again up to 6 times, 0.4 s, 0.8 s, ... apart
+const GAP = { smooth: 0, balanced: 50, light: 200 };   // pace(): ms of rest after each write of a frame
 
 const echo = (sid, did) => (u) => (u[0] === sid + 0x40 && u[1] === did[0] && u[2] === did[1]) || (u[0] === 0x7f && u[1] === sid);
-const same = (a, b) => !!a && !!b && Math.abs(a.bright - b.bright) < 2 && a.rgb.every((x, i) => Math.abs(x - b.rgb[i]) < 3);
+// (two dark ones are the same whatever their colour: a rainbow at no brightness, dark by day, is not written over and over)
+const same = (a, b) => !!a && !!b && Math.abs(a.bright - b.bright) < 2 && (a.bright <= 0 || a.rgb.every((x, i) => Math.abs(x - b.rgb[i]) < 3));
 
 class Lights extends EventEmitter {
     constructor(o) {
@@ -72,6 +82,24 @@ class Lights extends EventEmitter {
         this.writeFirst = !!o.writeFirst;
         this.blind = this.lights.length > 0 && this.lights.every((l) => l.blind);
         this.readFail = false;         // the last find(): reads busy or silent (the kind blind mode is for)
+        this._frozeAt = 0;             // an overlay on: when the scene stood still (0: it runs)
+        this.gapMs = 0; this._gapTill = 0;
+        this.pace(o.pace);
+    }
+
+    /** The rest after each write: 'smooth', 'balanced' or 'light' (anything else: 'smooth'). */
+    pace(level) { this.gapMs = GAP[level] || 0; this.paceLevel = GAP[level] != null ? level : 'smooth'; }
+
+    /** The scene's time now: while an overlay is on, the moment it began (the scene stands still). */
+    _sceneT(now) { return (this._frozeAt || now) - this.t0; }
+    /** The scene's colours change from frame to frame (it moves and no overlay holds it, or a flash is on). */
+    _moving(now) { return (S.moves(this.scene) && !this._frozeAt) || !!(this._flash && now < this._flash.until + 50); }
+    /** The overlay over a light (the one set last wins), or null. */
+    _overOf(light) {
+        if (!this._overs || !this._overs.size) return null;
+        let found = null;
+        for (const o of this._overs.values()) if (o.test(light)) found = o;
+        return found;
     }
 
     get rate() { const t = this.now(); this._times = this._times.filter((x) => t - x < 3000); return this._times.length / 3; }
@@ -235,18 +263,19 @@ class Lights extends EventEmitter {
         if (this.carOwns(light)) return null;
         if (this._flash && now < this._flash.until) return { rgb: this._flash.rgb, bright: 100 };
         // the overlay set last wins
-        const ov = this._overs ? Array.from(this._overs.values()).reverse().find((o) => o.test(light)) : null;
+        const ov = this._overOf(light);
         // (an overlay, a turn signal's glow or an open door, still shows while the lights are off by day)
         if (ov) { const v = ov.at(now - ov.t0, !!this._phase); return { rgb: v.rgb, bright: Math.round(v.bright * (this._dim || 1)) }; }
         const sc = scene || this.scene;
         if (!sc) return null;
-        const v = S.lightAt(sc, light, t == null ? now - this.t0 : t);
+        const v = S.lightAt(sc, light, t == null ? this._sceneT(now) : t);
         return { rgb: v.rgb, bright: Math.round(v.bright * this._dim) };
     }
 
     show(scene) {
         const once = S.lasts(scene);
         this.scene = scene; this.t0 = this.now(); this._frame = null;
+        if (this._frozeAt) this._frozeAt = this.t0;
         clearTimeout(this._onceTimer);
         // a once-only scene (welcome, pulse) runs, then its "then" (null: the car's colour), else its still colour
         if (once) {
@@ -296,6 +325,10 @@ class Lights extends EventEmitter {
             this._overs.delete(key);
             this._overs.set(key, { test, at, t0: this.now() });
         }
+        // the scene stands still under an overlay, and goes on from where it stood once the last is off
+        const now = this.now();
+        if (this._overs.size && !this._frozeAt) this._frozeAt = now;
+        else if (!this._overs.size && this._frozeAt) { this.t0 += now - this._frozeAt; this._frozeAt = 0; }
         this._frame = null;
         this._kick();
     }
@@ -351,15 +384,18 @@ class Lights extends EventEmitter {
         }
         const now = this.now(), flashing = !!(this._flash && now < this._flash.until + 50), over = !!(this._overs && this._overs.size);
         if (!this.scene && !flashing && !over) return null;
-        const moving = S.moves(this.scene) || flashing || over, renew = moving ? MOVE_RENEW_MS : RENEW_MS, hold = moving ? MOVE_HOLD_S : HOLD_S;
         for (let tries = 0; tries < 2; tries++) {
             if (!this._frame || !this._frame.todo.length) {
                 if (this._frame && this._frame.wrote) this._frames.push(now);
                 this._phase = !this._phase;             // (overlays that blink: on one frame, off the next)
-                this._frame = { t: now - this.t0, todo: this._plan(now - this.t0), wrote: false };
+                const t = this._sceneT(now);
+                this._frame = { t, todo: this._plan(t), wrote: false };
             }
             while (this._frame.todo.length) {
                 const it = this._frame.todo.shift();
+                // a write for colours that change frame to frame (a moving scene, a blink, a flash) holds 5 s and is
+                // renewed every 3 s; a still colour's (also a scene standing still under a blink) 60 s, every 40 s
+                const renew = it.moving ? MOVE_RENEW_MS : RENEW_MS, hold = it.moving ? MOVE_HOLD_S : HOLD_S;
                 // renewed in time for its hold, which may be a shorter one than now's (#197: a blink's writes hold 5 s,
                 // and the still colour after it was renewed only after 40 s: the car's own colour in between)
                 const due = it.need.some((l) => { const had = this._last.get(l); return !same(it.want, had) || now - had.at > Math.min(renew, had.hold * 1000 - 2000); });
@@ -376,7 +412,8 @@ class Lights extends EventEmitter {
      * a write for each light that wants another. [{ lights (written), need (the lights it is for), want, nad }]
      */
     _plan(t) {
-        const items = [], moving = S.moves(this.scene) || !!(this._flash && this.now() < this._flash.until + 50) || !!(this._overs && this._overs.size);
+        // (moving: the scene's colours, or a flash; a blink's lights count as moving on their own writes only)
+        const items = [], moving = this._moving(this.now());
         for (let bus = 0; bus < BUSES.length; bus++) {
             // (no scene: only the lights an overlay or a flash colours; the others keep the car's own colour)
             const all = this.lights.filter((l) => l.bus === bus).sort((a, b) => a.y - b.y);
@@ -392,8 +429,9 @@ class Lights extends EventEmitter {
             // wanted colour until their own writes came (#264: the upper lights flashed the lower colour), so then only
             // the lights due are written, each its own colour.
             if (most && !moving && count[top] < on.length && on.every((l, i) => key(wants[i]) !== top || same(wants[i], this._last.get(l)))) most = null;
-            if (most) items.push({ lights: on, need: on.filter((l, i) => key(wants[i]) === top), want: most, nad: ALL });
-            on.forEach((l, i) => { if (!most || key(wants[i]) !== top) items.push({ lights: [l], need: [l], want: wants[i], nad: l.nad }); });
+            const over = (ls) => moving || ls.some((l) => !this.carOwns(l) && !!this._overOf(l));
+            if (most) { const need = on.filter((l, i) => key(wants[i]) === top); items.push({ lights: on, need, want: most, nad: ALL, moving: over(need) }); }
+            on.forEach((l, i) => { if (!most || key(wants[i]) !== top) items.push({ lights: [l], need: [l], want: wants[i], nad: l.nad, moving: over([l]) }); });
         }
         return items;
     }
@@ -450,6 +488,9 @@ class Lights extends EventEmitter {
                     continue;
                 }
                 if (this._checkAt && this.now() >= this._checkAt && !this._release.length) { this._checkAt = 0; this._again(); continue; }
+                // pace(): a rest after our last write before the next colour (a give-back goes at once)
+                const rest = this._release.length ? 0 : this._gapTill - this.now();
+                if (rest > 0) { this._timer = setTimeout(() => this._kick(), rest); return; }
                 const w = this._next();
                 if (!w) {
                     // all written: a still colour (or giving back) sent once more a little later
@@ -463,6 +504,7 @@ class Lights extends EventEmitter {
                 let reply = null;
                 // one write at a time (the gateway takes no second); a busy gateway is asked again soon, not after 1 s
                 try { reply = await this.diag.physical(this.bdc, 0x2e, w.frame, 1500, echo(0x2e, w.frame), { retryBaseMs: 20, maxRetries: 10 }); } catch (e) { this.error = String(e && e.message || e); }
+                if (!w.off && this.gapMs) this._gapTill = this.now() + this.gapMs;
                 if (reply && reply[0] === 0x6e) {
                     this._fails = 0; this.writes++; this._times.push(this.now());
                     // (a bus given back: once more later; one not taken is not)
@@ -494,4 +536,4 @@ class Lights extends EventEmitter {
     }
 }
 
-module.exports = { Lights, HOLD_S, RENEW_MS, MOVE_HOLD_S };
+module.exports = { Lights, HOLD_S, RENEW_MS, MOVE_HOLD_S, GAP };
