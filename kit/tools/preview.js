@@ -6,7 +6,7 @@
  *   node kit/tools/preview.js dist/car_vitals [outDir] [clicks...] [--set key=value ...] [--gpu FILE]
  *
  * clicks = component names to "press" between frames, e.g. BTN_PAGE BTN_PAGE;
- * also wait=<seconds>, render (draw a frame now) and frames=<n> (n frames at 60 a second, in
+ * also wait=<seconds>, render (draw a frame now), tab=<n> (open the app's page tab n, as a tap on it) and frames=<n> (n frames at 60 a second, in
  * real time, so demo data and animations move as on the car: with --gpu and mgu-renderd --raw
  * that is a 60 fps video).
  * Demo data is forced on. Each image the app pushes is written as
@@ -29,12 +29,16 @@ if (previewLanguage === 'en') {
 }
 const args = process.argv.slice(3);
 // outDir is optional: a first argument that is an option, a step or a component name (BTN_PAGE, SET_THEME) is not it
-const out = path.resolve(args[0] && !args[0].startsWith('--') && !/^(wait=|frames=|render$|[A-Z][A-Z0-9]*_)/.test(args[0]) ? args.shift() : 'preview');
+const out = path.resolve(args[0] && !args[0].startsWith('--') && !/^(wait=|frames=|tab=|render$|[A-Z][A-Z0-9]*_)/.test(args[0]) ? args.shift() : 'preview');
 const sets = {};
 const clicks = [];
 for (let i = 0; i < args.length; i++) {
     if (args[i] === '--gpu') process.env.MGU_RENDERD_FILE = path.resolve(args[++i]);
-    else if (args[i] === '--set') { const [k, v] = args[++i].split('='); sets[k] = isNaN(Number(v)) ? (v === 'true' ? true : v === 'false' ? false : v) : Number(v); }
+    else if (args[i] === '--set') {
+        // key=value; a value that starts with { or [ is JSON (an object setting, e.g. a look)
+        const a = args[++i], k = a.slice(0, a.indexOf('=')), v = a.slice(a.indexOf('=') + 1);
+        sets[k] = /^[{[]/.test(v) ? JSON.parse(v) : isNaN(Number(v)) ? (v === 'true' ? true : v === 'false' ? false : v) : Number(v);
+    }
     else clicks.push(args[i]);
 }
 fs.mkdirSync(out, { recursive: true });
@@ -63,6 +67,7 @@ setTimeout(async () => {
         // wait=<seconds> pauses (demo data keeps running); render forces a frame
         if (/^wait=/.test(c)) { await new Promise((r) => setTimeout(r, Number(c.slice(5)) * 1000)); continue; }
         if (c === 'render') { await loopFn(); await renderWidgets(); continue; }
+        if (/^tab=/.test(c)) { if (hu.display && hu.display.onTab) await hu.display.onTab(Number(c.slice(4))); else console.warn('no tabs'); continue; }
         if (/^frames=/.test(c)) {
             const n = Number(c.slice(7)), t0 = Date.now();
             for (let i = 0; i < n; i++) {

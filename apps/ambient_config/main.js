@@ -5,7 +5,9 @@
  * Tabs:
  *   Colour         the colour ring (and white) for the whole car, the upper lights or the lower ones, the
  *                  brightness, and the car from above lit as the car is; Original colour gives the light back
- *   Animations     Solid, Breathing, Rainbow, Smooth fade, Colour wave, how fast, shown moving on the car picture;
+ *   Animations     Solid, Breathing, Rainbow, Smooth fade, Colour wave, and the ones round the cabin's strips in the
+ *                  moving strip's colour (Comet, Comet trail, Bounce, Colour wipe, Centre out, Sparkle, Two comets),
+ *                  how fast, shown moving on the car picture;
  *                  Turn signal glow (that side's door lines blink green with it), Open door red (its line blinking) and
  *                  Hazard red (every light pulses red while the hazards are on), each off until switched on
  *   Driving modes  for each driving mode the car has: Choose colour (the Colour and Animations tabs change that mode's
@@ -47,6 +49,16 @@ const MODE_NAMES = { sport: 'Sport', comfort: 'Comfort', eco: 'Eco Pro', adaptiv
 const QUICK = [['Red', [255, 0, 0]], ['Orange', [255, 100, 0]], ['Amber', [255, 170, 0]], ['Yellow', [255, 235, 0]], ['Green', [0, 255, 60]],
     ['Cyan', [0, 230, 255]], ['Blue', [0, 70, 255]], ['Violet', [120, 60, 255]], ['Pink', [255, 40, 170]], ['White', [255, 255, 255]]];
 const RING = { cx: 290, cy: 288, R: 186, r: 136 }, DIAL = { cx: 655, cy: 400, R: 54, r: 43 };
+const PART_NAMES = { all: 'Whole car', upper: 'Upper lights', lower: 'Lower lights', accent: 'Moving strip' };
+// the Animations tab: what each does, under the buttons
+const KIND_TEXT = {
+    solid: 'No animation, a steady colour', breathing: 'Slowly brighter and dimmer', rainbow: 'Every colour in turn',
+    fade: 'Upper colour to lower colour and back', wave: 'Colour rolling from side to side',
+    comet: 'The moving strip runs round the cabin', trail: 'The moving strip with a softer one behind it',
+    bounce: 'The moving strip from door to door and back', wipe: 'Strip by strip into the moving strip\'s colour and back',
+    centre: 'From the dash\'s middle out to the rear doors', sparkle: 'A strip here and there lights up',
+    twin: 'Two moving strips round the cabin, opposite each other',
+};
 
 const ON_BY_DEFAULT = ['follow', 'flashAlerts'];
 const MOVE_DRAW_MS = 250;            // a moving scene's picture: at most 4 a second
@@ -307,9 +319,12 @@ mgu.run({
         const isOn = () => (editing ? !!control.modeLook(editing) : control.on());
         const done = () => { editing = null; page = 2; return redraw(); };
         // what the picture shows: a driving mode being changed as it will look, else the lights as the car shows them
-        const pictureOf = (l, lk) => (editing ? (x) => S.lightAt(lk, x, Date.now() - T0) : l);
-        const partColour = (l) => (part === 'lower' ? l.lower : l.upper);
-        const shown = () => (lights.lights.length ? lights.lights : sample());
+        const pictureOf = (l, lk) => (editing ? (x) => S.lightAt(lk, x, Date.now() - T0, ringNow()) : l);
+        const partColour = (l) => (part === 'accent' ? S.accentOf(l) : part === 'lower' ? l.lower : l.upper);
+        // (the picture's G20 made once: the ring of its lights is worked out once, scenes.js ringOf)
+        const SAMPLE = sample();
+        const shown = () => (lights.lights.length ? lights.lights : SAMPLE);
+        const ringNow = () => S.ringOf(shown());
         const rhd = () => settings.get('drive') === 'rhd';
         // the car's picture on the Colour and Animations tabs, and how a finger has turned it (carview.js): leaned back
         // (pitch) and turned about its length (roll), the nose always up
@@ -324,6 +339,7 @@ mgu.run({
         const setRgb = (rgb) => {
             const l = look(), b = partColour(l).bright;
             const c = { rgb: rgb.slice(), bright: b || 80 };
+            if (part === 'accent') { setLook({ accent: c }); return redraw(); }
             if (part !== 'lower') l.upper = c;
             if (part !== 'upper') l.lower = Object.assign({}, c, part === 'all' ? {} : { bright: l.lower.bright });
             setLook({ upper: l.upper, lower: l.lower });
@@ -331,6 +347,7 @@ mgu.run({
         };
         const setBright = (b) => {
             const l = look(), v = Math.max(5, Math.min(100, Math.round(b)));
+            if (part === 'accent') { setLook({ accent: { rgb: S.accentOf(l).rgb.slice(), bright: v } }); return redraw(); }
             if (part !== 'lower') l.upper.bright = v;
             if (part !== 'upper') l.lower.bright = v;
             setLook({ upper: l.upper, lower: l.lower });
@@ -366,7 +383,7 @@ mgu.run({
             if (lights.error && lights.state !== 'none') cv.text(lights.error, x, y + 26, 18, t.warn);
         }
         // the car picture: the lights as the car shows them (the car's own colour: grey)
-        const carNow = (l) => (lights.scene ? lights.at(l) : null);
+        const carNow = (l) => (lights.scene ? lights.at(l, null, null, ringNow()) : null);
 
         function drawColour(cv, t) {
             const l = look(), c = partColour(l), sel = nearest(c.rgb);
@@ -378,16 +395,17 @@ mgu.run({
             const shownRgb = c.rgb.map((x) => Math.round(x * (0.35 + 0.65 * c.bright / 100)));
             cv.arc(RING.cx, RING.cy, 0, RING.r - 18, 0, 360, shownRgb);
             cv.text(nearest(c.rgb), RING.cx, RING.cy + 4, 38, textOn(shownRgb), { align: 'center', font: 'bold' });
-            cv.text(part === 'all' ? 'Whole car' : part === 'upper' ? 'Upper lights' : 'Lower lights', RING.cx, RING.cy + 40, 20, textOn(shownRgb), { align: 'center' });
+            cv.text(PART_NAMES[part], RING.cx, RING.cy + 40, 20, textOn(shownRgb), { align: 'center' });
             G.button(cv, t, 44, 446, 56, 48, '<', () => stepHue(-15), { key: 'h-' });
             G.button(cv, t, 480, 446, 56, 48, '>', () => stepHue(15), { key: 'h+' });
 
             cv.text('Colouring', 566, 92, 20, t.dim);
-            [['all', 'Whole car'], ['upper', 'Upper lights'], ['lower', 'Lower lights']].forEach(([k, n], i) => {
-                G.button(cv, t, 566, 104 + i * 56, 176, 46, n, () => { part = k; return redraw(); }, { primary: part === k, key: 'part-' + k });
+            // (the moving strip: the colour that runs round the cabin in Comet, Colour wipe and the others)
+            ['all', 'upper', 'lower', 'accent'].forEach((k, i) => {
+                G.button(cv, t, 566, 102 + i * 48, 176, 42, PART_NAMES[k], () => { part = k; return redraw(); }, { primary: part === k, key: 'part-' + k });
             });
             // the ring has every colour at its fullest: white is its own button
-            G.button(cv, t, 566, 272, 176, 46, 'White', () => setRgb([255, 255, 255]), { primary: isOn() && sel === 'White', key: 'white' });
+            G.button(cv, t, 566, 298, 176, 42, 'White', () => setRgb([255, 255, 255]), { primary: isOn() && sel === 'White', key: 'white' });
             cv.arc(DIAL.cx, DIAL.cy, DIAL.r, DIAL.R, -135, 135, withAlpha('#ffffff', 0.12), { round: true });
             cv.arc(DIAL.cx, DIAL.cy, DIAL.r, DIAL.R, -135, -135 + 270 * c.bright / 100, S.hsv(h, 1, 1), { round: true });
             cv.text(c.bright + '%', DIAL.cx, DIAL.cy + 6, 28, t.text, { align: 'center', font: 'bold' });
@@ -411,7 +429,8 @@ mgu.run({
             [['upper', 'Upper', l.upper, 'Dash and door lines'], ['lower', 'Lower', l.lower, 'Footwells, door pockets and handles']].forEach(([k, n, v, where], i) => {
                 const y = 100 + i * 46;
                 legendMark(cv, k, x, y + 12, v.rgb);
-                cv.text(n + ': ' + nearest(v.rgb) + (bright ? ', ' + v.bright + '%' : ''), x + 40, y + 19, 20, t.text);
+                const strip = k === 'upper' && S.steps(l) ? ', strip ' + nearest(S.accentOf(l).rgb) : '';
+                cv.text(n + ': ' + nearest(v.rgb) + (bright ? ', ' + v.bright + '%' : '') + strip, x + 40, y + 19, 20, t.text);
                 cv.text(where, x + 40, y + 37, 15, t.dim);
             });
         }
@@ -439,20 +458,21 @@ mgu.run({
         function drawAnimations(cv, t) {
             const l = look();
             G.panel(cv, t, 24, 44, 640, 468, editing ? 'Animation for ' + MODE_NAMES[editing] : 'Animation');
-            const kinds = [['solid', 'No animation, a steady colour'], ['breathing', 'Slowly brighter and dimmer'], ['rainbow', 'Every colour in turn'],
-                ['fade', 'Upper colour to lower colour and back'], ['wave', 'Colour rolling from side to side']];
-            kinds.forEach(([k, d], i) => {
-                const y = 92 + i * 66, on = isOn() && l.kind === k;
-                G.button(cv, t, 44, y, 220, 50, S.NAMES[k], () => { setLook({ kind: k }); return redraw(); }, { primary: on, key: 'k-' + k });
-                cv.text(d, 284, y + 32, 20, on ? t.text : t.dim);
+            // three a row; what the one on does under them
+            S.KINDS.forEach((k, i) => {
+                const x = 44 + (i % 3) * 204, y = 98 + Math.floor(i / 3) * 56;
+                G.button(cv, t, x, y, 192, 46, S.NAMES[k], () => { setLook({ kind: k }); return redraw(); }, { primary: isOn() && l.kind === k, key: 'k-' + k });
             });
+            const kindNow = isOn() && KIND_TEXT[l.kind] ? l.kind : 'solid';
+            cv.text(KIND_TEXT[kindNow], 44, 346, 20, t.text);
+            if (S.steps({ kind: kindNow })) cv.text('Moving strip: ' + nearest(S.accentOf(l).rgb) + ' (Colour tab, Moving strip)', 44, 374, 18, t.dim);
             cv.text('Speed', 44, 470, 20, t.dim);
             G.segment(cv, t, 120, 440, 436, 48, [[1, 'Slow'], [2, 'Normal'], [3, 'Fast']]
                 .map(([v, n]) => ({ label: n, run: () => { setLook({ speed: v }); return redraw(); }, on: (l.speed || 2) === v, key: 'sp-' + v })));
 
             G.panel(cv, t, 678, 44, 898, 468, editing ? MODE_NAMES[editing] + ' will look' : 'In the car');
             // the picture shows the animation picked even before the car has answered
-            const preview = (x) => (lights.scene ? lights.at(x) : control.on() ? S.lightAt(l, x, Date.now() - T0) : null);
+            const preview = (x) => (lights.scene ? lights.at(x, null, null, ringNow()) : control.on() ? S.lightAt(l, x, Date.now() - T0, ringNow()) : null);
             drawCarView(cv, t, CAR_BOX[1], shown(), pictureOf(preview, l), carOpts());
             const x = 1150;
             legend(cv, t, x, l, false);

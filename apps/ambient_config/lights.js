@@ -23,6 +23,10 @@
  * there once the last overlay is off), so each blink frame is only the blinking lights' own writes: no NAD 0 write
  * of the scene's colour each frame that lit the blinking line in that colour for a moment, and no write for the other
  * bus's animation in between, so the blink goes about twice as fast and stays clean.
+ * Ring scenes (comet, wipe, ...: scenes.js) change only a strip or two a step and hold every other light's colour: their
+ * writes hold as a still colour's do (60 s, renewed every 40 s), and a bus gets its NAD 0 write only when that is fewer
+ * writes than each changed light's own (a NAD 0 write recolours the bus's other lights, which then need theirs again),
+ * so a step is the one or two strips that change.
  * pace(level): a rest after each of our writes, so the head unit's diagnostic service (and the other apps that use
  * it) gets air between them: 'smooth' none (as fast as the gateway goes), 'balanced' GAP.balanced ms, 'light'
  * GAP.light ms (fewer frames a second, the least load). Give-backs and one-off commands do not wait.
@@ -93,7 +97,7 @@ class Lights extends EventEmitter {
     /** The scene's time now: while an overlay is on, the moment it began (the scene stands still). */
     _sceneT(now) { return (this._frozeAt || now) - this.t0; }
     /** The scene's colours change from frame to frame (it moves and no overlay holds it, or a flash is on). */
-    _moving(now) { return (S.moves(this.scene) && !this._frozeAt) || !!(this._flash && now < this._flash.until + 50); }
+    _moving(now) { return (S.moves(this.scene) && !S.steps(this.scene) && !this._frozeAt) || !!(this._flash && now < this._flash.until + 50); }
     /** The overlay over a light (the one set last wins), or null. */
     _overOf(light) {
         if (!this._overs || !this._overs.size) return null;
@@ -257,8 +261,8 @@ class Lights extends EventEmitter {
         return this.lights;
     }
 
-    /** What a light shows now. */
-    at(light, scene, t) {
+    /** What a light shows now (ring: the ring it is on, scenes.js ringOf; default the car's lights'). */
+    at(light, scene, t, ring) {
         const now = this.now();
         if (this.carOwns(light)) return null;
         if (this._flash && now < this._flash.until) return { rgb: this._flash.rgb, bright: 100 };
@@ -268,7 +272,7 @@ class Lights extends EventEmitter {
         if (ov) { const v = ov.at(now - ov.t0, !!this._phase); return { rgb: v.rgb, bright: Math.round(v.bright * (this._dim || 1)) }; }
         const sc = scene || this.scene;
         if (!sc) return null;
-        const v = S.lightAt(sc, light, t == null ? this._sceneT(now) : t);
+        const v = S.lightAt(sc, light, t == null ? this._sceneT(now) : t, ring || S.ringOf(this.lights));
         return { rgb: v.rgb, bright: Math.round(v.bright * this._dim) };
     }
 
@@ -430,6 +434,13 @@ class Lights extends EventEmitter {
             // the lights due are written, each its own colour.
             if (most && !moving && count[top] < on.length && on.every((l, i) => key(wants[i]) !== top || same(wants[i], this._last.get(l)))) most = null;
             const over = (ls) => moving || ls.some((l) => !this.carOwns(l) && !!this._overOf(l));
+            // a ring scene: NAD 0 only when it is fewer writes than each changed light's own (it recolours the others,
+            // which are then written again)
+            if (most && S.steps(this.scene) && !moving) {
+                const changed = on.filter((l, i) => !same(wants[i], this._last.get(l)));
+                const others = on.length - count[top], changedTop = changed.filter((l) => key(wants[on.indexOf(l)]) === top).length;
+                if (1 + others >= changed.length || changedTop < 2) most = null;
+            }
             if (most) { const need = on.filter((l, i) => key(wants[i]) === top); items.push({ lights: on, need, want: most, nad: ALL, moving: over(need) }); }
             on.forEach((l, i) => { if (!most || key(wants[i]) !== top) items.push({ lights: [l], need: [l], want: wants[i], nad: l.nad, moving: over([l]) }); });
         }

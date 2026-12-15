@@ -681,6 +681,71 @@ ok(Math.round(S.hueOf([0, 0, 255])) === 240 && S.hsv(120, 1, 1).join() === '0,25
         await sleep(30);
     }
 
+    // the ring animations (comet, wipe, ...): on a G20 the 7 upper strips round the cabin, a step one or two strips
+    {
+        const G20 = L.sample(), ring = S.ringOf(G20);
+        ok(ring.n === 7 && ring.places.join() === 'side-d-rear,side-d-front,dash-d,dash-c,dash-p,side-p-front,side-p-rear' && ring.centre === 3,
+            'G20 ring: driver rear door, driver front door, the dash\'s three, passenger front and rear doors (' + ring.places.join() + ')');
+        ok(S.ringOf(G20) === ring, 'the ring worked out once per list of lights');
+        ok(G20.filter((l) => l.part === 'lower').every((l) => !ring.index.has(l)), 'no lower light on the ring');
+        const sc = { kind: 'comet', upper: { rgb: [255, 40, 170], bright: 80 }, lower: { rgb: [255, 200, 0], bright: 60 }, accent: { rgb: [0, 70, 255], bright: 100 }, speed: 2 };
+        const strip = (l) => G20.find((x) => ring.index.get(x) === l);
+        const row = (kind, s) => { sc.kind = kind; return [0, 1, 2, 3, 4, 5, 6].map((i) => S.lightAt(sc, strip(i), s * S.STEP[kind] + 1, ring).rgb.join() === '0,70,255' ? 'B' : '.').join(''); };
+        const rows = (kind, n) => { const out = []; for (let s = 0; s < n; s++) out.push(row(kind, s)); return out; };
+        const changes = (rs) => rs.slice(1).map((r, i) => r.split('').filter((c, j) => c !== rs[i][j]).length);
+        ok(rows('comet', 9).join(' ') === 'B...... .B..... ..B.... ...B... ....B.. .....B. ......B B...... .B.....', 'comet: one strip round the cabin, over the rear back to the start');
+        ok(changes(rows('comet', 14)).every((c) => c === 2), 'comet: 2 strips change a step');
+        ok(changes(rows('wipe', 28)).every((c) => c === 1), 'colour wipe: 1 strip a step');
+        ok(rows('wipe', 14)[6] === 'BBBBBBB' && rows('wipe', 14)[13] === '.......', 'colour wipe: all in the strip\'s colour, then all back');
+        ok(rows('bounce', 13).join(' ') === 'B...... .B..... ..B.... ...B... ....B.. .....B. ......B .....B. ....B.. ...B... ..B.... .B..... B......', 'bounce: door to door and back');
+        const ctr = rows('centre', 8);
+        ok(ctr[0] === '...B...' && ctr[3] === 'BBBBBBB' && ctr[7] === '.......' && ctr.every((r) => r === r.split('').reverse().join('')), 'centre out: from the dash\'s middle, both sides alike');
+        ok(changes(rows('centre', 16)).every((c) => c <= 2), 'centre out: at most 2 strips a step');
+        ok(changes(rows('sparkle', 40)).every((c) => c === 2) && rows('sparkle', 40).every((r) => r.split('B').length === 2), 'sparkle: one strip lit a step, never the same twice running');
+        ok(rows('twin', 7).every((r) => r.split('B').length === 3), 'two comets: two strips lit');
+        sc.kind = 'trail';
+        const tr = [0, 1, 2, 3, 4, 5, 6].map((i) => S.lightAt(sc, strip(i), 2 * S.STEP.trail + 1, ring).rgb.join());
+        ok(tr[2] === '0,70,255' && tr[1] !== '0,70,255' && tr[1] !== '255,40,170' && tr[3] === '255,40,170', 'comet trail: a half-colour strip behind the head');
+        const foot = G20.find((l) => l.part === 'lower');
+        ok(S.lightAt(sc, foot, 0, ring).rgb.join() === '255,200,0', 'ring animations: the lower lights keep the lower colour');
+        ok(S.lightAt(sc, strip(0), 0, null).rgb.join() === '255,40,170', 'no ring known: the base colour');
+        ok(S.steps(sc) && S.moves(sc) && !S.steps({ kind: 'rainbow' }), 'ring kinds go in steps');
+        ok(S.accentOf({ upper: { rgb: [1, 2, 3], bright: 70 } }).rgb.join() === '0,70,255' && S.accentOf({ upper: { rgb: [1, 2, 3], bright: 70 } }).bright === 70, 'no strip colour picked: blue at the upper brightness');
+
+        // on the car: a step is the strips that change (no NAD 0 over lights of another colour), the writes held as a
+        // still colour's (60 s), not renewed every 3 s
+        let clock = 3e6;
+        const hw = [];
+        const rdiag = { physical: async (t, sid, data) => {
+            await sleep(1);
+            if (sid === 0x22) return diag.physical(t, sid, data);
+            hw.push({ at: clock, bus: data[0] === 0xda ? 0 : 1, nad: data[2], hold: data[8], rgb: data.slice(5, 8).join() });
+            return [0x6e, data[0], data[1]];
+        } };
+        const lr = new Lights({ diag: rdiag, log, now: () => clock });
+        await lr.find();
+        const rr = S.ringOf(lr.lights);
+        ok(rr.n === 4, 'the test car\'s ring: dash driver, dash centre, both front doors (' + rr.places.join() + ')');
+        lr.show(Object.assign({}, sc, { kind: 'comet' }));
+        for (let i = 0; i < 10; i++) { await sleep(5); lr._kick(); }
+        const perStep = [];
+        for (let s = 1; s <= 8; s++) {
+            hw.length = 0;
+            clock += S.STEP.comet;
+            for (let i = 0; i < 10; i++) { await sleep(5); lr._kick(); }
+            perStep.push(hw.length);
+            if (s === 8) ok(hw.every((w) => w.nad !== 0 && w.hold === 60), 'comet steps: each strip its own write, held 60 s (' + hw.map((w) => w.bus + ':' + w.nad + '/' + w.hold).join(' ') + ')');
+        }
+        ok(perStep.every((n) => n === 2), 'comet on the car: 2 writes a step, the lower lights left alone (' + perStep.join() + ')');
+        lr.show(Object.assign({}, sc, { kind: 'wipe' }));
+        for (let i = 0; i < 10; i++) { await sleep(5); lr._kick(); }
+        const wipe = [];
+        for (let s = 1; s <= 8; s++) { hw.length = 0; clock += S.STEP.wipe; for (let i = 0; i < 10; i++) { await sleep(5); lr._kick(); } wipe.push(hw.length); }
+        ok(wipe.every((n) => n === 1), 'colour wipe on the car: 1 write a step (' + wipe.join() + ')');
+        lr.stop();
+        await sleep(30);
+    }
+
     // decorWith (#140): the decor lights with the upper colour (default) or the lower one, as BMW groups them
     {
         const sc = { kind: 'solid', upper: { rgb: [255, 0, 0], bright: 80 }, lower: { rgb: [0, 0, 255], bright: 40 } };
