@@ -109,6 +109,52 @@ const log = { info() {}, warn() {}, error() {} };
     ok(q.beats[0].indexOf('indL') >= 0 && q.beats[1].indexOf('indR') >= 0 && q.beats[0].indexOf('indR') < 0, 'Wig-Wag: left, then right');
     ok(!Presets.fill(q, 'nope') && q.name === 'Wig-Wag', 'an unknown effect changes nothing');
 
+    // the welcome and goodbye shows: outside flashes and the cabin by NAD 0 a bus, in one session
+    const Shows = require(path.join(APP, 'shows'));
+    const FN_REAR_FOG = 0x0E;
+    Shows.SHOWS.forEach((s) => {
+        ok(s.beats.length && s.beats.every((b) => b.ext.every((f) => Presets.LIGHTS.some((x) => x[0] === f))) && Shows.carMs(s, 2) <= Shows.SHOW_MAX_MS,
+            'show ' + s.name + ': known lights, ' + (Shows.carMs(s, 2) / 1000).toFixed(1) + ' s on the car (at most ' + Shows.SHOW_MAX_MS / 1000 + ')');
+    });
+    // a car without rear fogs: that function refused
+    const noFog = diag('flm'), base = noFog.physical;
+    noFog.physical = async (target, sid, data) => (sid === 0x2E && data[0] === 0xD5 && data[3] === FN_REAR_FOG
+        ? (sent.push([target, sid].concat(data)), [0x7F, 0x2E, 0x31]) : base(target, sid, data));
+    let showGate = null;
+    const sh = new Lamps({ diag: noFog, log, allowed: (what) => (what === 'goodbye' || what === 'welcome' ? showGate : 'no'), sleep: (ms) => sleep(Math.min(ms, 5)) });
+    await sh.find();
+    const cabinSeen = [];
+    const cabin = (beat) => { cabinSeen.push(beat.cabin); return beat.cabin === 'off' ? { rgb: [0, 0, 0], bright: 0 } : { rgb: [255, 40, 170], bright: 50 }; };
+    sent = [];
+    const wave = Shows.byId('wave');
+    const took = await sh.perform(wave, { what: 'goodbye', buses: [0, 1], cabin });
+    const cab = sent.filter((r) => r[1] === 0x2E && ((r[2] === 0xDA && r[3] === 0x5E) || (r[2] === 0xE3 && r[3] === 0xD1)));
+    const cabinBeats = wave.beats.filter((b) => b.cabin).length;
+    ok(took === true && cab.length === 2 * cabinBeats && cab.every((r) => r[4] === 0), 'show: the cabin by NAD 0 on both buses, each beat with a colour (' + cab.length + ' writes)');
+    ok(cab.some((r) => r[6] === 50 && r[7] === 254 && r[8] === 40 && r[9] === 170) && cab.some((r) => r[6] === 0), 'show: the cabin\'s colour and dark as the beats ask');
+    const fogAsked = sent.filter((r) => r[1] === 0x2E && r[2] === 0xD5 && r[5] === FN_REAR_FOG);
+    ok(fogAsked.length === 1, 'show: a light the car refuses is asked once and left out (rear fog ' + fogAsked.length + 'x)');
+    const sflash = sent.filter((r) => r[1] === 0x2E && r[2] === 0xD5 && r[r.length - 1] > 0);
+    ok(sflash.length > 0 && sflash.every((r) => r[r.length - 1] <= 15), 'show: outside flashes of at most 150 ms (' + sflash.length + ')');
+    const last = sent[sent.length - 1];
+    ok(last[1] === 0x10 && last[2] === 0x01 && sent.some((r) => r[2] === 0xD5 && r[5] === 0x06 && r[r.length - 1] === 0), 'show: the used functions back at 0, the session left');
+    ok(sh.running === null && /Wave goodbye done/.test(sh.note), 'show: done (' + sh.note + ')');
+    // resting after it; then the gate (the car moving) stops it before anything is written
+    ok(/rest/.test(String(await sh.perform(wave, { what: 'goodbye' }) === undefined || sh.note)), 'show: a second one right after rests (' + sh.note + ')');
+    sh.restUntil = 0;
+    showGate = 'the car is moving';
+    sent = [];
+    await sh.perform(Shows.byId('awaken'), { what: 'welcome', buses: [0, 1], cabin });
+    ok(writes().length === 0 && /not started: the car is moving/.test(sh.note), 'show: the car moving, nothing written (' + sh.note + ')');
+    showGate = null;
+    // the car drives off mid-show: it stops at the next beat and gives the lights back
+    sent = [];
+    let beatsRun = 0;
+    sh.on('beat', () => { if (++beatsRun === 2) showGate = 'the car is moving'; });
+    await sh.perform(Shows.byId('scanner'), { what: 'welcome', buses: [0, 1], cabin });
+    ok(beatsRun === 2 && /stopped: the car is moving/.test(sh.note) && sent[sent.length - 1][2] === 0x01, 'show: stops when the car moves off, session left (' + sh.note + ')');
+    showGate = null;
+
     console.log('ambient lamps: ' + checks + ' checks, ' + fails + ' failed');
     process.exit(fails ? 1 : 0);
 })().catch((e) => { console.log('FAIL ' + (e && e.stack || e)); process.exit(1); });

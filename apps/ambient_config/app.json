@@ -1,14 +1,14 @@
 {
   "id": "ambient_config",
   "title": "Ambient config",
-  "description": "Any colour on the ambient light, animations, and a look for each driving mode",
+  "description": "Any colour on the ambient light, animations, a look for each driving mode, and welcome and goodbye light shows",
   "texts": {
     "zh-CN": {
       "title": "氛围灯设置",
       "description": "自定义氛围灯颜色和动画，可为不同驾驶模式设置不同的灯光效果。"
     }
   },
-  "version": "2.9.0",
+  "version": "2.10.0",
   "vendor": "custom",
   "loggingId": "OAA4",
   "iconGlyph": "ambient",
@@ -191,6 +191,28 @@
       "type": "bool",
       "default": false,
       "hidden": true
+    },
+    {
+      "key": "welcomeShow",
+      "label": "Welcome and goodbye light shows: the outside lights and the cabin when you unlock and lock",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "welcomePick",
+      "label": "Show when unlocked",
+      "type": "choice",
+      "default": "awaken",
+      "options": [["none", "None"], ["awaken", "Awaken"], ["sweep", "Sweep"], ["heartbeat", "Heartbeat"], ["scanner", "Scanner"]],
+      "when": { "welcomeShow": [true] }
+    },
+    {
+      "key": "goodbyePick",
+      "label": "Show when locked",
+      "type": "choice",
+      "default": "fade",
+      "options": [["none", "None"], ["fade", "Fade out"], ["wave", "Wave goodbye"]],
+      "when": { "welcomeShow": [true] }
     },
     {
       "key": "strobe",

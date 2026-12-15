@@ -21,6 +21,10 @@
  *   stealthWhy(l) -> null (possible) | why not;   playWhy(l) -> null | why not
  */
 const { Strobe, HEAD, F, SIDES, flashTicks, MAX_MS } = require('./strobe');
+const { writeFrame } = require('./lin');
+const { SHOW_MAX_MS } = require('./shows');
+const CABIN_S = 8;                  // a show's cabin colour holds this long (the look is written over it after)
+const SHOW_REST_MS = 3000;          // a show's rest after it: a goodbye may follow a welcome soon (a short stop)
 
 const STEALTH_MS = 10 * 60000;      // at most this long a press
 const KEEP_MS = 2000;
@@ -97,6 +101,64 @@ class Lamps extends Strobe {
             this.log.info('lamps: ' + end[0] + ' after ' + beats + ' beats');
             this._say(end[0], end[1]);
         }
+    }
+
+    /**
+     * A welcome or goodbye show (shows.js) once: each beat's outside lights flashed, and the cabin set with one NAD 0
+     * write a bus (o.cabin(beat) -> { rgb, bright } or null; o.buses: the buses with lights). allowed(o.what) is asked
+     * before every beat. A light function the body controller refuses (a car without rear fogs) is left out of the
+     * rest of the show; only a show where nothing is taken stops. At the end every used function back (time 0) and the
+     * session left; the cabin is the app's again (the caller redraws it).
+     */
+    perform(show, o) { return this._held(() => this._perform(show, o || {})); }
+    async _perform(show, o) {
+        if (this.running) return;
+        const what = o.what || 'welcome';
+        const why = playWhy(this) || this._resting() || this.allowed(what);
+        if (why) { this._say(show.name + ' not started: ' + why, 'warn'); return false; }
+        this.running = what; this._stop = false; this._say(show.name + '...');
+        const t0 = this.now(), used = {}, refused = {}, buses = o.buses || [];
+        let end = null, beats = 0, taken = 0;
+        try {
+            const r = await this._ask(0x40, 0x10, [0x03]);
+            if (!r || r[0] !== 0x50) { end = [show.name + ': the body controller refused the diagnostic session', 'warn']; return false; }
+            for (let k = 0; k < show.beats.length && !this._stop; k++) {
+                const stopWhy = this.allowed(what);
+                if (stopWhy) { end = [show.name + ' stopped: ' + stopWhy, 'warn']; break; }
+                if (this.now() - t0 > SHOW_MAX_MS) { end = [show.name + ' cut short (' + SHOW_MAX_MS / 1000 + ' s at most)', 'dim']; break; }
+                const beat = show.beats[k], at = this.now(), ticks = flashTicks(Math.min(150, beat.ms));
+                const c = beat.cabin && o.cabin ? o.cabin(beat) : null;
+                if (c) {
+                    for (const bus of buses) {
+                        const w = await this._ask(0x40, 0x2E, writeFrame(bus, 0, c.rgb, c.bright, CABIN_S));
+                        if (w && w[0] === 0x6E) taken++;
+                    }
+                }
+                for (const name of beat.ext) {
+                    if (F[name] === undefined || refused[name]) continue;
+                    const res = await this._fn(name, ticks);
+                    used[name] = true;
+                    if (res === true) taken++;
+                    else { refused[name] = res; this.log.info('show: ' + name + ' refused (' + res + '), left out'); }
+                }
+                beats++;
+                this.beat = k;
+                this.emit('beat', k);
+                const left = beat.ms - (this.now() - at);
+                if (left > 0) await this.sleep(left);
+            }
+            if (!end && !taken) end = [show.name + ': the car took none of its lights', 'warn'];
+            if (!end) end = [this._stop ? show.name + ' stopped' : show.name + ' done', 'dim'];
+        } finally {
+            for (const name of Object.keys(used)) if (!refused[name]) await this._fn(name, 0);
+            await this._ask(0x40, 0x10, [0x01]);
+            this.running = null; this.beat = null;
+            if (beats > 0) this._rest(t0, SHOW_REST_MS);
+            if (!end) end = [show.name + ' stopped', 'warn'];
+            this.log.info('show: ' + end[0] + ' after ' + beats + ' beats');
+            this._say(end[0], end[1]);
+        }
+        return taken > 0;
     }
 
     /** The headlight units dark until stop, o.ms (at most STEALTH_MS) or allowed() saying no. */

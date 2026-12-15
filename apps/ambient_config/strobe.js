@@ -515,9 +515,10 @@ class Strobe extends EventEmitter {
         return this._resting() || this.allowed('strobe');
     }
 
-    _rest(t0) {
+    /** After a run: rest at least as long as it ran (and minMs, REST_MS by default); counted in the budget. */
+    _rest(t0, minMs) {
         const t1 = this.now();
-        this.restUntil = t1 + Math.max(REST_MS, t1 - t0);
+        this.restUntil = t1 + Math.max(minMs || REST_MS, t1 - t0);
         this.runs = (this.runs || []).filter((r) => r[1] > t1 - BUDGET_WINDOW_MS).concat([[t0, t1]]);
     }
 

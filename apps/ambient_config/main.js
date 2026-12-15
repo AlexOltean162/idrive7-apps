@@ -14,6 +14,8 @@
  *                  look until Done), the animation button stepping through them, or Original colour (BMW's); with
  *                  nothing chosen, the Colour tab's colour; welcome sweep, Sport pulse, Redline's shift flash
  *   Favourites     six saved looks: tap to put one on
+ *   Welcome        (with its setting) the show of the outside lights and the cabin played when the car is unlocked,
+ *                  and the one when it is locked and left (shows.js), or None; Play now plays one from inside
  * Everything goes to the car as it is picked. The lights are driven through the body controller (lights.js); a car
  * whose body controller does not answer keeps BMW's own colours (ambient.js), offered on the Colour tab.
  * It runs from the platform's start (app.json "autostart"): the look and the driving modes work with the app closed.
@@ -34,6 +36,8 @@ const { gateChecks, gateWhy } = require('./strobe');
 // the strobe with your own light sequence and Stealth (lamps.js, presets.js, seqview.js: from Exterior Lights, PR #254)
 const { Lamps, stealthWhy, playWhy } = require('./lamps');
 const Presets = require('./presets');
+// the welcome and goodbye shows: outside lights and cabin together at unlock and lock (shows.js)
+const Shows = require('./shows');
 const { drawSequencer, drawStealth } = require('./seqview');
 const { Lever, beamOf, pullsOf, holdOf, HOLDS } = require('./lever');
 const Parked = require('./kit/parked');
@@ -66,6 +70,9 @@ const STROBE_DRAW_MS = 100;          // the Strobe, Sequencer and Stealth tabs: 
 const FIND_LATER_MS = 5000;          // lights known from an earlier start: read again once the first colour is out
 const FAULT_RECHECK_MS = 30000;      // a light faulty at the search: read again this long after our colour is on
 const IDLE_MS = 15 * 60000;          // without the car's own state: not driven nor the app used this long = parked and left
+const SHOW_BOOT_MS = 90000;          // the car found unlocked this soon after the head unit's start: it woke for the unlock
+const SHOW_AGAIN_MS = 60000;         // the same show (welcome or goodbye) not again sooner
+const SHOW_LATE_MS = 20000;          // a show waiting for the lamp control is dropped after this long
 /* The car's turn signals (Light.StatusFunctionsIndicators activeFunctionIndicateDirection, by name or number): the
  * driver's (held or tapped), the driving assistant's, and the hazards; the lock and alarm flashes are none. */
 const TURN = { DAUERBLINKEN_LINKS: 'left', TIPPBLINKEN_LINKS: 'left', DAUERBLINKEN_RECHTS: 'right', TIPPBLINKEN_RECHTS: 'right',
@@ -145,6 +152,10 @@ async function background(bg) {
     // can sleep; living, ignition, driving: ours again. A car that has not said its state: not driven and the app not
     // used for IDLE_MS counts as left
     let stateSeen = false, activeT = Date.now(), carState, headUnitOff = false;
+    // the welcome show when the car goes from parked (locked, nobody in it) to someone in it, or is found so just after
+    // the head unit's start; the goodbye show when it goes from someone in it to parked (set further down)
+    const bootT = Date.now();
+    let showOnCondition = null;
     // away: the car locked and left, or the head unit off (nobody using it, going to sleep) with the ignition off: the
     // lights given back while the diagnostic link still sends (its sleep guard holds everything a minute later)
     const awayNow = () => control.away((carState !== undefined && carState <= 3) || (headUnitOff && !(carState >= 7)));
@@ -165,7 +176,9 @@ async function background(bg) {
         if (n === undefined) return;
         if (!sources.has(field)) { sources.add(field); log.info('vehicle state: from ' + field + ' (' + n + ')'); }
         stateSeen = true;
+        const was = carState;
         carState = n;
+        if (showOnCondition) showOnCondition(was, n);
         awayNow();
     };
     signals.watch('de.bmw.infrastructure.VehicleCondition', '1', {
@@ -215,7 +228,9 @@ async function background(bg) {
     const checks = () => gateChecks({ setting: settings.get('strobe') === true, stealth: settings.get('stealth') === true, away: control._away, moving: parked.moving() });
     // Stop all (kit/panic.js) from any app: nothing new starts until it ends
     let panicked = false;
-    const gate = (what) => (panicked ? 'Stopped by Stop all' : gateWhy(checks(), what));
+    // the welcome and goodbye shows: their own setting and the car standing (a goodbye runs as the car is left)
+    const showWhy = () => (settings.get('welcomeShow') !== true ? 'switched off in the settings' : parked.moving() ? 'the car is moving' : null);
+    const gate = (what) => (panicked ? 'Stopped by Stop all' : what === 'welcome' || what === 'goodbye' ? showWhy() : gateWhy(checks(), what));
     // the high beam's channels learned on a headlight unit, kept in the data folder
     const fs = require('fs'), path = require('path');
     const chFile = bg.dataDir ? path.join(bg.dataDir, 'strobe_channels.json') : null;
@@ -232,11 +247,46 @@ async function background(bg) {
         headsAsked = true;
         strobe.findHeads().catch((e) => { headsAsked = false; log.warn('stealth: ' + e); });
     };
+    // the lamp control, found once (the strobe's tabs and the shows share it)
+    let finding = null;
+    const findLamps = () => finding || (finding = strobe.find().then((k) => { finding = null; return k; }, (e) => { finding = null; log.warn('strobe: ' + e); return null; }));
     const findStrobe = () => {
-        if (settings.get('strobe') === true && !strobe.kind) strobe.find().then(findHeads, (e) => log.warn('strobe: ' + e));
+        const want = settings.get('strobe') === true || settings.get('welcomeShow') === true;
+        if (want && !strobe.kind) findLamps().then(findHeads);
         else findHeads();
     };
     findStrobe();
+    // a show: its beats' cabin colours from the look (scaled by the beat's brightness), the buses with lights (none while
+    // IterioDev's Comfort has the lights), and the look written again after it (for a goodbye: the car's own colour)
+    const runShow = (show, what) => {
+        const buses = others.comfort ? [] : lights.lights.map((l) => l.bus).filter((b, i, a) => a.indexOf(b) === i);
+        const cabin = (beat) => {
+            if (beat.cabin === 'off') return { rgb: [0, 0, 0], bright: 0 };
+            const lk = control.target().look || control.look();
+            const base = beat.cabin === 'accent' ? S.accentOf(lk) : Array.isArray(beat.cabin) ? { rgb: beat.cabin, bright: 100 } : lk.upper;
+            return { rgb: base.rgb, bright: beat.bright === null ? base.bright : Math.round(base.bright * beat.bright / 100) };
+        };
+        return strobe.perform(show, { what, buses, cabin }).then(() => lights.redraw(), (e) => log.warn('show: ' + e));
+    };
+    const lastShow = {};
+    const playShow = async (what) => {
+        if (settings.get('welcomeShow') !== true) return;
+        const show = Shows.byId(settings.get(what === 'welcome' ? 'welcomePick' : 'goodbyePick') || (what === 'welcome' ? 'awaken' : 'fade'));
+        const t = Date.now();
+        if (!show || t - (lastShow[what] || 0) < SHOW_AGAIN_MS) return;
+        lastShow[what] = t;
+        log.info('show: ' + what + ' (' + show.name + ')');
+        if (!strobe.kind) {
+            await findLamps();
+            if (!strobe.kind || Date.now() - t > SHOW_LATE_MS) { log.info('show: ' + what + ' dropped, the lamp control ' + (strobe.kind ? 'came too late' : 'not found')); return; }
+        }
+        await runShow(show, what);
+    };
+    showOnCondition = (was, n) => {
+        const parkedN = (x) => x !== undefined && x <= 3;
+        if (n >= 5 && n <= 7 && (parkedN(was) || (was === undefined && Date.now() - bootT < SHOW_BOOT_MS))) playShow('welcome').catch((e) => log.warn('show: ' + e));
+        else if (parkedN(n) && was >= 5) playShow('goodbye').catch((e) => log.warn('show: ' + e));
+    };
     // the flasher lever (lever.js): three quick pulls while parked (also while driving with strobeLeverDriving, for
     // private property) start the strobe as the Strobe page has it, while its Lever start is on (off until switched on),
     // and the lever held while it flashes stops it; the light status read only from then on, 10 times a second (a quick pull
@@ -276,6 +326,7 @@ async function background(bg) {
     settings.onChange((key) => {
         if (key === 'strobe') { if (settings.get('strobe') === true) findStrobe(); else strobe.stop(); }
         if (key === 'stealth') { if (settings.get('stealth') === true) findStrobe(); else if (strobe.running === 'stealth') strobe.stop(); }
+        if (key === 'welcomeShow') { if (settings.get('welcomeShow') === true) findStrobe(); else if (strobe.running === 'welcome' || strobe.running === 'goodbye') strobe.stop(); }
         if (key === 'strobeLever') watchLever();
         if (key === 'strobeLeverPulls') lever.pulls = pullsOf(settings.get('strobeLeverPulls'));
         if (key === 'strobeLeverHold') lever.hold = holdOf(settings.get('strobeLeverHold'));
@@ -289,7 +340,7 @@ async function background(bg) {
         });
     }
     // (the car locked and left mid-flash: the gate says no at the next step and the strobe stops)
-    return { ambient, lights, control, active, others, strobe, checks, lookAgain: () => lights.find({ force: true }).then(counted) };
+    return { ambient, lights, control, active, others, strobe, checks, runShow, lookAgain: () => lights.find({ force: true }).then(counted) };
 }
 
 const nearest = (rgb) => {
@@ -306,10 +357,14 @@ mgu.run({
     background,
     async start(ctx) {
         const { ui, settings, log } = ctx;
-        const { ambient, lights, control, active, others, strobe, checks, lookAgain } = ctx.background || await background(ctx);
+        const { ambient, lights, control, active, others, strobe, checks, runShow, lookAgain } = ctx.background || await background(ctx);
         // the Strobe tab only with its experimental setting on
         // and Sequencer with it; Stealth only with its own setting as well
-        const tabs = () => TABS.concat(settings.get('strobe') === true ? ['Strobe', 'Sequencer'].concat(settings.get('stealth') === true ? ['Stealth'] : []) : []);
+        // and Welcome with the welcome and goodbye shows' setting
+        const tabs = () => TABS.concat(settings.get('welcomeShow') === true ? ['Welcome'] : [],
+            settings.get('strobe') === true ? ['Strobe', 'Sequencer'].concat(settings.get('stealth') === true ? ['Stealth'] : []) : []);
+        // the tabs on the lamps that pause the ambient lights while open
+        const lampTab = (i) => ['Strobe', 'Sequencer', 'Stealth'].indexOf(tabs()[i === undefined ? page : i]) >= 0;
         // editing: null (the driver's own look) or a driving mode whose look the Colour and Animations tabs change
         let page = 0, part = 'all', dirty = true, editing = null;
         const T0 = Date.now();
@@ -687,6 +742,40 @@ mgu.run({
                 beatLen: () => { const v = [200, 250, 300, 400, 500]; p.beatMs = v[(v.indexOf(p.beatMs) + 1) % v.length]; savePresets(); return redraw(); },
             });
         }
+        /*
+         * Welcome (with its setting): the show played when the car is unlocked and the one when it is locked and left
+         * (shows.js), None for neither, and Play now to see one from inside (parked).
+         */
+        function drawWelcome(cv, t) {
+            [['welcome', 'When unlocked', 'welcomePick', 'awaken', 24], ['goodbye', 'When locked', 'goodbyePick', 'fade', 812]].forEach(([what, title, key, def, x]) => {
+                G.panel(cv, t, x, 44, 764, 468, title);
+                const cur = settings.get(key) || def, show = Shows.byId(cur), playing = !!strobe && strobe.running === what;
+                [['none', 'None']].concat(Shows.SHOWS.filter((s) => s.when === what).map((s) => [s.id, s.name])).forEach(([id, name], i) => {
+                    G.button(cv, t, x + 20 + (i % 3) * 244, 98 + Math.floor(i / 3) * 56, 232, 46, name, () => { settings.set(key, id); return redraw(); },
+                        { primary: cur === id, key: what + '-' + id });
+                });
+                if (show) {
+                    wrapText(cv, show.text, x + 20, 236, 724, 20, t.text);
+                    cv.text('About ' + Math.round(Shows.carMs(show, lights.lights.length ? lights.lights.map((l) => l.bus).filter((v, i, a) => a.indexOf(v) === i).length : 2) / 1000) + ' s', x + 20, 330, 18, t.dim);
+                }
+                const busy = !strobe || !strobe.kind || (!!strobe.running && !playing);
+                G.button(cv, t, x + 20, 446, 232, 50, playing ? 'Stop' : 'Play now', () => {
+                    if (playing) strobe.stop(); else if (show) runShow(show, what);
+                    return redraw();
+                }, { primary: playing, key: 'play-' + what, busy: busy || (!show && !playing) });
+            });
+            const why = !strobe ? 'Not available' : !strobe.kind ? 'Looking for the outside lights\' control...' : playWhy(strobe);
+            const note = why || (strobe.note ? strobe.note : 'Outside lights: ' + strobe.kindName);
+            cv.text(note, 300, 478, 18, why || strobe.noteType === 'warn' ? t.warn : t.dim);
+        }
+        function wrapText(cv, text, x, y, w, size, colour) {
+            const lines = [];
+            text.split(' ').forEach((word) => {
+                const last = lines.length - 1, joined = last >= 0 ? lines[last] + ' ' + word : word;
+                if (last >= 0 && cv.textWidth(joined, size) <= w) lines[last] = joined; else lines.push(word);
+            });
+            lines.forEach((line, i) => cv.text(line, x, y + i * (size + 8), size, colour));
+        }
         // Stealth (its own setting, private property only): the headlight units dark while parked, for the minutes set
         let stealthT0 = 0;
         function drawStealthTab(cv, t) {
@@ -705,7 +794,8 @@ mgu.run({
         async function render() {
             const t = ctx.theme(), cv = ctx.canvas(W, H).clear(t.bg);
             if (page >= tabs().length) page = 0;
-            [drawColour, drawAnimations, drawModes, drawFavs, drawStrobe, drawSeq, drawStealthTab][page](cv, t);
+            ({ Colour: drawColour, Animations: drawAnimations, 'Driving modes': drawModes, Favourites: drawFavs, Welcome: drawWelcome,
+                Strobe: drawStrobe, Sequencer: drawSeq, Stealth: drawStealthTab })[tabs()[page]](cv, t);
             G.frame(cv, t, tabs(), page, []);
             dirty = false;
             await ui.image('MAIN_GFX', cv);
@@ -720,7 +810,7 @@ mgu.run({
         const animating = () => !!((lights.scene && S.moves(lights.scene)) || (lights._overs && lights._overs.size));
         const pauseCheck = () => {
             // (and the Sequencer and Stealth tabs: the same body controller and headlights)
-            const want = page >= 4 && tabs().length > 4 && Date.now() - strobeSeen < SEEN_MS;
+            const want = lampTab() && Date.now() - strobeSeen < SEEN_MS;
             if (want && !paused) {
                 paused = { moving: animating() };
                 log.info('ambient: ' + (paused.moving ? 'animation' : 'light updates') + ' paused for the Strobe tab');
@@ -739,7 +829,7 @@ mgu.run({
         let movedAt = 0, strobeAt = 0;
         const tick = () => {
             const now = Date.now();
-            if (page >= 4) { strobeSeen = now; pauseCheck(); }
+            if (lampTab()) { strobeSeen = now; pauseCheck(); }
             const moving = (lights.scene && S.moves(lights.scene)) || (page === 1 && control.on() && S.moves(look()));
             const due = moving && page <= 1 && now - movedAt >= MOVE_DRAW_MS;
             if (due) movedAt = now;
@@ -804,7 +894,7 @@ mgu.run({
                 return null;
             });
         }
-        ctx.onTab((i) => { page = i; if (i >= 2) editing = null; if (i >= 4) strobeSeen = Date.now(); pauseCheck(); return redraw(); });
+        ctx.onTab((i) => { page = i; if (i >= 2) editing = null; if (lampTab(i)) strobeSeen = Date.now(); pauseCheck(); return redraw(); });
         lights.on('change', () => { dirty = true; });
         ambient.on('change', () => { dirty = true; });
         others.on('change', () => { dirty = true; });
